@@ -1,0 +1,110 @@
+name: Build ZWRT (SR1010 / SR1010 Max / F7005MV3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - next
+    paths:
+      - 'target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-sr1010.dts'
+      - 'target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-sr1010-max.dts'
+      - 'target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-f7005mv3.dts'
+      - 'target/linux/zte/image/routers.mk'
+      - 'target/linux/zte/image/pon-onus.mk'
+      - 'target/linux/zte/image/Makefile'
+      - 'target/linux/zte/mkfw/**'
+      - 'package/firmware/zte/flies/**'
+      - '.github/workflows/build-zte-3models.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.model }} (${{ matrix.device }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    concurrency:
+      group: build-zte-${{ matrix.device }}-${{ github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: zte_zxslc-sr1010
+            model: ZXSLC SR1010
+          - device: zte_zxslc-sr1010-max
+            model: ZXSLC SR1010 Max
+          - device: zte_f7005mv3
+            model: ZXHN F7005MV3
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /usr/local/lib/android
+          sudo apt-get clean
+          docker system prune -af || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure device ${{ matrix.device }}
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y
+          EOF
+          make defconfig
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y$' .config
+          echo "Selected profile: ${{ matrix.device }}"
+
+      - name: Download sources
+        run: |
+          make download -j$(nproc) || make download -j1 V=s
+
+      - name: Build firmware
+        run: |
+          df -h .
+          make -j$(nproc) 2>&1 | tee build.log || make -j1 V=s
+          df -h .
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          cp bin/targets/zte/zx279133/*-"${{ matrix.device }}"-squashfs-sysupgrade.bin artifacts/ 2>/dev/null || true
+          cp bin/targets/zte/zx279133/*-"${{ matrix.device }}"-initramfs.itb artifacts/ 2>/dev/null || true
+          ls -lh artifacts/
+          test -n "$(ls artifacts/*sysupgrade.bin 2>/dev/null)" || { echo "ERROR: no sysupgrade.bin generated for ${{ matrix.device }}"; exit 1; }
+          rm -rf build_dir staging_dir toolchain dl tmp logs feeds build.log
+          df -h .
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
